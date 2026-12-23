@@ -486,3 +486,6 @@ PLANEJAMENTO.md
 
 # Settlement files written by the settlement job (default output directory)
 settlement-files/
+
+# Load test summaries written by k6 (handleSummary)
+load-tests/results/

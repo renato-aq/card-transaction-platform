@@ -13,6 +13,8 @@
     <PackageReference Include="Aspire.Hosting.Dotnet" Version="17.0.0" />
     <PackageReference Include="Aspire.Hosting.Kafka" Version="17.0.0" />
     <PackageReference Include="Aspire.Hosting.PostgreSQL" Version="17.0.0" />
+    <!-- Transitive from Aspire.Hosting; pinned past GHSA-r5w3-c3gf-w53h (YamlDotNet < 18.1.2). -->
+    <PackageReference Include="YamlDotNet" Version="18.1.2" />
   </ItemGroup>
 
 </Project>
