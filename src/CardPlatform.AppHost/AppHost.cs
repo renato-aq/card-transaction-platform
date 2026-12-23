@@ -40,6 +40,7 @@ builder.AddDotnetProject("settlement-job", "../CardPlatform.Settlement.Job")
 // Load tests (k6): one container per scenario, started on demand from the Aspire dashboard.
 AddK6Scenario("k6-smoke", "smoke.js");
 AddK6Scenario("k6-authorize", "authorize.js");
+AddK6Scenario("k6-lifecycle", "lifecycle.js");
 
 builder.Build().Run();
 

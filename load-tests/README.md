@@ -8,6 +8,7 @@ installed.
 |------------|------------|----------------------------------------------------------------|
 | `smoke.js` | `k6-smoke` | 1 VU, 5 iterations on a minimal pool (2 cards, 1 merchant): reads a card back and authorizes a purchase, with checks |
 | `authorize.js` | `k6-authorize` | Constant-rate authorization: `POST /authorizations` at a fixed arrival rate (default 50/s for 2 min, after a 15 s warm-up), with thresholds on latency, errors and checks |
+| `lifecycle.js` | `k6-lifecycle` | Full cycle: authorize, pause, then capture (80%) or void (20%), at a constant rate of cycles (default 20/s for 2 min, after a 15 s warm-up), with thresholds per step and a check of merchant balances |
 
 ## Running a scenario
 
@@ -66,6 +67,7 @@ export function setup() {
 
 export default function (pool) {
   const { card, merchantAccountId } = pickFromPool(pool); // round-robin by exec.scenario.iterationInTest
+  // also returned: `iteration` (the number it used) and `merchantIndex` (the merchant's position in the pool)
   // ... POST /authorizations with pool.sizing.amount
 }
 ```
@@ -186,6 +188,133 @@ Authorization (measured phase, without setup and warm-up)
 `achieved` is the measured iterations over `DURATION`; `dropped` iterations are the ones k6 could not start because
 it ran out of VUs (raise `MAX_VUS`), so the rate was not held. The same values are in the JSON file, under the
 metric names with `{scenario:authorize}`.
+
+## Full cycle (`lifecycle.js`)
+
+Real use of a purchase: every authorization is closed afterwards. Each iteration (a **cycle**) authorizes a purchase of
+`AMOUNT` on the next card of the pool, waits `PAUSE`, and then captures it (`POST /authorizations/{id}/capture`) or
+voids it (`POST /authorizations/{id}/void`). It exercises what `authorize.js` does not: holds closed in the Ledger
+(ADR 0007), the hot `holds` and merchant accounts under optimistic concurrency (ADR 0006), and two outbox events per
+purchase (ADR 0010). A declined or failed authorization ends the cycle without a second request.
+
+Cycles start at a constant arrival rate, in a `warmup` scenario and then the measured `lifecycle` scenario, as in
+`authorize.js` (same round-robin offset, same pool sizing: one purchase per cycle, so each card still gets at most 3
+purchases a minute; a capture or void is the same purchase for the velocity rule).
+
+| Variable         | Default            | Meaning                                                              |
+|------------------|--------------------|----------------------------------------------------------------------|
+| `RATE`           | `20`               | Cycles per second (a whole number), in both phases; each cycle is two requests |
+| `DURATION`       | `2m`               | Duration of the measured phase                                       |
+| `WARMUP`         | `15s`              | Duration of the warm-up (`0s` for none)                              |
+| `PAUSE`          | `0.5s`             | Pause between the authorization and its capture or void (`0s`, `0.2s`, `1s`) |
+| `VOID_RATIO`     | `0.2`              | Share of the cycles that end in a void (0 to 1); the rest are captured |
+| `BALANCE_SAMPLE` | `min(5, merchants)`| Merchants whose balance the teardown checks (the first ones of the pool) |
+| `VUS`            | `max(10, RATE × (PAUSE + 1 s))` | VUs allocated before the start, per phase             |
+| `MAX_VUS`        | `VUS × 4`          | Most VUs k6 may start per phase                                      |
+
+`AMOUNT`, `POOL_CARDS` and `POOL_MERCHANTS` work as above. The default rate is lower than `authorize.js`'s because a
+cycle is two Ledger writes on the hot accounts: 20 cycles/s is 20 authorizations, 16 captures and 4 voids a second.
+
+**Capture or void.** The choice is deterministic per iteration (across both phases): iteration `i` voids when the
+fractional part of `i × 0.618…` (the golden ratio) is below `VOID_RATIO`. That sequence spreads evenly over `[0, 1)`,
+also within the iterations of each merchant (every `POOL_MERCHANTS`-th one), so every merchant gets about the same
+share of voids; `i mod 5 == 0` would make merchants 0 and 5 void every time with 10 merchants. Caveat: the golden
+ratio's own pattern aliases when `POOL_MERCHANTS` is a Fibonacci number ≥ 55 (55, 89, 144, …): `POOL_MERCHANTS × 0.618…`
+is then almost a whole number, so a merchant's sequence drifts slowly (by `0.008` a cycle with 55, `0.005` with 89,
+`0.003` with 144) and, over a run's few dozen cycles per merchant, some merchants always void and others never do. The
+global ratio and the balance check stay correct; only the per-merchant share is skewed.
+
+A capture or void answered with `409` is not retried: the purchase stays `Approved` with its hold pending (the money
+stays reserved on the card) and the cycle produces one event, not two.
+
+**Thresholds** (measured phase, per step, on the tag `step` = `authorize`, `capture` or `void`):
+`http_req_duration{scenario:lifecycle,step:<step>}` p95 < 250 ms and p99 < 500 ms, and
+`http_req_failed{scenario:lifecycle,step:<step>}` < 1%. Checks: `201` and `status: approved` on the authorization,
+`200` and `status: captured` / `voided` on the capture or void.
+
+**Counters** of the measured phase: `authorizations_approved`, `authorizations_declined` (tagged `reason`),
+`cycles_captured` and `cycles_voided` (the real ratio), `hold_not_pending`, `concurrency_conflict` and
+`ledger_unavailable`, the last three tagged with the `step` where they happened.
+
+### Balance check
+
+Every run creates its merchants, so a merchant's balance in the Ledger is the sum of the amounts captured for it in
+this run. k6 VUs share no state and the teardown cannot read metrics, so the check is split:
+
+- every iteration knows its merchant's index in the pool (the round-robin of `pickFromPool`), and counts a
+  `200 captured` in `merchant_captures{merchant:<index>}`; a capture with **no answer, a `5xx` or a timeout** counts in
+  `merchant_captures_unknown{merchant:<index>}` instead, since the Ledger may have captured the hold after the
+  Authorization gave up (ADR 0009). Both count every phase, warm-up included, as the balance does. A `409` or a `422`
+  did not move money (the Ledger's transaction was rolled back, or the hold was already closed), so it counts in
+  neither;
+- the `teardown`, after every cycle is over, reads the balance of the first `BALANCE_SAMPLE` merchants
+  (`GET /accounts/{id}/balance` on the Ledger) into the gauge `merchant_balance{merchant:<index>}`;
+- `handleSummary` compares, for each sampled merchant, the balance with `merchant_captures × AMOUNT`, prints the
+  result and writes it to the JSON file under `balance_check` (`passed`, and per merchant `balance`, `captures`,
+  `unknown`, `expected`, `result`).
+
+A merchant **matches** when the balance equals the expected sum. With captures of unknown outcome the check is
+**inconclusive**: it says whether the balance is within `[captures, captures + unknown] × AMOUNT`, and the run's check
+is not passed. A balance outside the range is a **MISMATCH**. "The scenario ended successfully" therefore means no
+capture of a sampled merchant had an unknown outcome; then the comparison is exact.
+
+k6 decides the exit code before `handleSummary` runs, so the comparison above is the detail, and the exit code comes
+from a threshold on the signed counter `merchant_balance_diff{merchant:<index>}` (sampled merchants only, in integer
+cents so amounts like `0.10` compare exactly): every `200 captured` adds `AMOUNT` in cents, and the teardown subtracts
+the balance it read in cents. The threshold `count==0` for each sampled merchant fails the run (exit code `99`) when
+the balance differs from the confirmed captures.
+
+- **Unknown outcomes** add nothing to the difference (the teardown cannot know them). If the Ledger did capture them,
+  the balance is higher than the confirmed captures, the difference is negative and the threshold fails, while the
+  report marks the merchant `inconclusive`. If none of them moved money, the threshold passes and the report still
+  says `inconclusive` (`balance_check.passed` is `false`). So a run with unknown outcomes may exit `99` without a real
+  inconsistency: look at the `Balance check` line before calling it a bug.
+- **A balance that could not be read** (any answer but `200`) adds 1 cent to the difference instead of the balance,
+  so the difference cannot be zero and the threshold fails; the report says `not read` and the error is logged.
+
+### Events on the `authorizations` topic
+
+Each completed cycle writes two events through the outbox: `authorization.approved` and `authorization.captured` or
+`authorization.voided` (a declined purchase writes one, `authorization.declined`). The counter
+`authorization_events_expected` (all phases) counts the events the run should have produced: one per `201`
+authorization and one per `200` capture or void. The outbox is published
+asynchronously, so compare after it has drained, not as a threshold:
+
+```bash
+# end offsets of the topic, before and after the run: the difference is the run's events
+docker exec <kafka container> kafka-get-offsets --bootstrap-server localhost:29092 --topic authorizations
+# or the Fraud Worker's history: in psql on frauddb (docker exec -it <postgres container> psql -U postgres -d frauddb,
+# with the password of the postgres resource)
+#   select type, count(*) from processed_messages where processed_at > '<start of the run, UTC>' group by type;
+```
+
+### Reading the summary
+
+The per-step lines are under `http_req_duration` and `http_req_failed`, marked `{ scenario:lifecycle,step:<step> }`.
+The report at the end has the same numbers, the real ratio of captures and voids, the error counters and the balance
+check. From a run at the default rate (Debug build, 20 cycles/s):
+
+```
+Full cycle (measured phase, without setup and warm-up)
+  target:      20 cycles/s for 120s (warm-up 15s), pause 0.5s, 20% voids, 400 cards, 10 merchants
+  achieved:    20.01 cycles/s (2401 iterations, 0 dropped)
+Latency and failures per step
+  authorize p50 13.3 ms, p95 390.1 ms, p99 564.0 ms, max 1033.6 ms; 0.79% failed (2401 requests)
+  capture   p50 10.6 ms, p95 392.7 ms, p99 587.1 ms, max 1022.8 ms; 1.52% failed (1904 requests)
+  void      p50 10.3 ms, p95 392.2 ms, p99 542.1 ms, max 712.8 ms; 0.84% failed (478 requests)
+Outcomes
+  authorized:  2382 approved, 0 declined
+  closed:      1875 captured (79.8%), 474 voided (20.2%)
+  hold_not_pending:         0
+  409 concurrency_conflict: 52 (authorize 19, capture 29, void 4)
+  503 ledger_unavailable:   0 (authorize 0, capture 0, void 0)
+  checks:      98.91% passed
+Balance check of 5 merchants (all phases): PASSED
+  merchant 0: balance 2070, 207 captures x 10 = 2070 -> match
+  ...
+Events expected on the authorizations topic (all phases): 5333
+  pool setup:  8.6s
+```
 
 ## Adding a scenario
 

@@ -80,14 +80,18 @@ export function setupPool(sizing) {
 }
 
 // Card and merchant of the current iteration, in round-robin by the iteration number of the scenario plus `offset`, so
-// the purchases of a card are evenly spaced. exec.scenario.iterationInTest restarts at 0 in every scenario: a scenario
+// the purchases of a card are evenly spaced. Also returns that number (`iteration`) and the merchant's position in the
+// pool (`merchantIndex`). exec.scenario.iterationInTest restarts at 0 in every scenario: a scenario
 // that follows another one (e.g. the measured phase after a warm-up) passes the iterations before it as `offset`, so
 // the round-robin carries on instead of starting over at the first card.
 export function pickFromPool(pool, offset = 0) {
   const iteration = exec.scenario.iterationInTest + Math.ceil(offset);
+  const merchantIndex = iteration % pool.merchantAccountIds.length;
   return {
     card: pool.cards[iteration % pool.cards.length],
-    merchantAccountId: pool.merchantAccountIds[iteration % pool.merchantAccountIds.length],
+    merchantAccountId: pool.merchantAccountIds[merchantIndex],
+    iteration,
+    merchantIndex,
   };
 }
 
@@ -168,7 +172,8 @@ function expectStatus(response, status, call) {
   return response;
 }
 
-function errorCode(response) {
+// `code` of a ProblemDetails response, null when the body has none.
+export function errorCode(response) {
   try {
     return response.json('code');
   } catch (error) {
@@ -176,7 +181,7 @@ function errorCode(response) {
   }
 }
 
-function positiveNumber(name, fallback) {
+export function positiveNumber(name, fallback) {
   const value = __ENV[name] === undefined ? fallback : Number(__ENV[name]);
   if (!(value > 0)) {
     throw new Error(`${name} must be a positive number, got ${__ENV[name] ?? fallback}.`);
@@ -184,7 +189,7 @@ function positiveNumber(name, fallback) {
   return value;
 }
 
-function positiveInteger(name, fallback) {
+export function positiveInteger(name, fallback) {
   const value = positiveNumber(name, fallback);
   if (!Number.isInteger(value)) {
     throw new Error(`${name} must be a whole number, got ${value}.`);
@@ -194,7 +199,7 @@ function positiveInteger(name, fallback) {
 
 // Seconds of a k6-style duration: 90s, 2m, 1h or a combination such as 1m30s. A unit is required: k6 itself reads a
 // bare number as milliseconds, so the scenarios pass `${seconds}s` to k6, never the variable as given.
-function parseDuration(name, text) {
+export function parseDuration(name, text) {
   const units = { h: 3600, m: 60, s: 1 };
   const trimmed = String(text).trim();
   const parts = /^(\d+(\.\d+)?[hms])+$/.test(trimmed) ? trimmed.match(/\d+(\.\d+)?[hms]/g) : null;
