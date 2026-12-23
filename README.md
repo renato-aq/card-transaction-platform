@@ -912,3 +912,4 @@ See [docs/adr](docs/adr) for the reasoning behind the main technical choices:
 11. [Consume integration events idempotently](docs/adr/0011-consume-integration-events-idempotently.md)
 12. [Judge purchases by fraud rules at approval](docs/adr/0012-judge-purchases-by-fraud-rules-at-approval.md)
 13. [Generate the settlement file by streaming merchant partitions in parallel](docs/adr/0013-generate-the-settlement-file-by-streaming-merchant-partitions-in-parallel.md)
+14. [Load test the platform with k6 run from the Aspire AppHost](docs/adr/0014-load-test-the-platform-with-k6-run-from-the-aspire-apphost.md)
