@@ -44,6 +44,9 @@ Shared projects: `ServiceDefaults` (OpenTelemetry, health checks, resilience, se
 publisher, the idempotent Kafka consumer with retries and dead-letter topics, used by the services' Infrastructure
 layers).
 
+The [load tests](#load-tests) are not a service: k6 scripts in `load-tests/`, each run on demand as a container of the
+AppHost against the public APIs.
+
 ## Tech stack
 
 - **.NET 10**, ASP.NET Core, Entity Framework Core
@@ -51,6 +54,7 @@ layers).
 - **PostgreSQL**, **Kafka** (Confluent.Kafka through the Aspire integration), Kafka UI
 - **OpenTelemetry** (traces, metrics, logs)
 - **xUnit**, WebApplicationFactory, Testcontainers
+- **k6** for load tests, run as containers from the AppHost
 - **GitHub Actions** CI
 
 ## Getting started
@@ -683,6 +687,57 @@ faster only with parallel partitions (1.76 times at 4, 2.16 times at 8); reading
 `naive` at this volume, and its time grows with the merchants' whole history, not only the settled day (see the
 document's limitations).
 
+## Load tests
+
+k6 scripts in [`load-tests/`](load-tests/README.md) load the platform through its public HTTP APIs
+([ADR 0014](docs/adr/0014-load-test-the-platform-with-k6-run-from-the-aspire-apphost.md)). Each scenario is a
+`grafana/k6` container resource of the AppHost with an explicit start, like the Settlement Job: it does not start
+with the platform, waits for the APIs when started, and creates its own pool of funded cards and merchants through
+them, sized so the fraud rules never fire.
+
+| Resource | Scenario | Defaults |
+|---|---|---|
+| `k6-smoke` | Reads a card back and authorizes 5 purchases, with checks | 1 VU, 5 iterations |
+| `k6-authorize` | `POST /authorizations` at a constant arrival rate | 50/s for 2 min, after a 15 s warm-up |
+| `k6-lifecycle` | Full cycle: authorize, then capture (80%) or void (20%), with a check of merchant balances | 20 cycles/s for 2 min |
+| `k6-idempotency` | 30% of the purchases sent again with the same `Idempotency-Key`, after the answer or concurrently, with a check of card balances | 20 purchases/s for 2 min |
+| `k6-stress` | A staircase of rates, to find where the platform saturates and how it fails | 25, 50, 100, 200 and 400/s, 1 min each |
+
+With the platform running, start one from the dashboard (**Start** on the resource) or from the terminal:
+
+```bash
+aspire resource k6-authorize start
+aspire logs k6-authorize
+```
+
+A scenario exits with `0` when its thresholds pass and `99` when one is crossed (the stress judges its thresholds per
+stage and exits `0` when it runs to the end). Each run writes its k6 summary to `load-tests/results/` (not versioned);
+the variables of each scenario (`LoadTests__RATE`, `LoadTests__DURATION`, …) and how to read its report are in
+[load-tests/README.md](load-tests/README.md).
+
+### Results
+
+Median of 3 runs of each scenario at its defaults, each on a clean database, with the services in Release and
+everything (services, PostgreSQL, Kafka and k6) on an Apple M4 laptop; full environment, method, every run, the
+findings and the limits of these numbers in [docs/load-tests.md](docs/load-tests.md):
+
+| Scenario | Rate | p50 | p95 | p99 | Failed | Thresholds (p95 < 250 ms, p99 < 500 ms, failed < 1%, …) |
+|---|---|---|---|---|---|---|
+| Constant-rate authorization | 50/s | 11.4 ms | 468.2 ms | 681.4 ms | 2.70% | **violated** in every run (all four) |
+| Full cycle, authorize / capture / void | 20 cycles/s | 12.0 / 8.6 / 8.7 ms | 318.7 / 308.1 / 304.0 ms | 511.8 / 507.4 / 462.0 ms | 0.33 / 0.68 / 0.21% | **p95 violated** on every step in every run; **p99 violated** for capture in every run (authorize 2 of 3, void 1 of 3); errors < 1% and the balance check passed |
+| Idempotent retries, first request / sequential retry | 20 purchases/s | 13.8 / 4.1 ms | 130.6 / 49.0 ms | 249.5 / 190.2 ms | 0.00% | **passed** in every run, 0 divergent keys |
+| Stress, highest stage within every threshold | 25/s | 14.8 ms | 189.8 ms | 336.4 ms | 0.00% | 50/s and above violate all three |
+
+The platform answers fast at the median (11–15 ms), but its tail grows with the rate from about 25 purchases/s on this
+machine: every authorization and capture writes a hot account (the per-currency `holds` account, the merchants), so
+concurrent purchases conflict under optimistic concurrency, are retried with backoff and some end in
+`409 concurrency_conflict` (ADR 0006, ADR 0007). Past 100/s the Ledger slows beyond the client's budget, the circuit
+breaker opens and the platform fails fast with `503 ledger_unavailable` (ADR 0009), and approved purchases collapse
+(87.9/s at 100/s, 18.5/s at 200/s, 0.4/s at 400/s). Retries with the same `Idempotency-Key` returned the first answer
+every time and never placed a second hold. One known limitation came out of the stress: after an overload the
+circuit breaker stays open while there is no traffic, so the first concurrent burst afterwards loses all but one
+request; see the document's findings.
+
 ## Demo
 
 With the platform running (`aspire run`) and the variables of the [Ledger API](#ledger-api) and
@@ -846,7 +901,7 @@ blocked
 
 ```
 src/
-  CardPlatform.AppHost/               Aspire orchestration (PostgreSQL, Kafka, Kafka UI, services)
+  CardPlatform.AppHost/               Aspire orchestration (PostgreSQL, Kafka, Kafka UI, services, k6 scenarios)
   CardPlatform.ServiceDefaults/       Shared observability, health checks, resilience
   CardPlatform.Contracts/             Integration events, envelope, serializer, topics, NameBasedGuid
   CardPlatform.Messaging/             Transactional outbox (outbox_messages) and its Kafka publisher, idempotent consumer (processed_messages), retries and dead-letter topics
@@ -881,6 +936,8 @@ tests/
   CardPlatform.Settlement.Job.Tests/  File layout, command line, seed, both strategies (same file) and parallel runs against Testcontainers PostgreSQL
 docs/adr/                             Architecture Decision Records
 docs/benchmarks.md                    Settlement Job benchmark: environment, method, results and how to reproduce them
+docs/load-tests.md                    Load test results: environment, method, results, findings and how to reproduce them
+load-tests/                           k6 scenarios (smoke, authorize, lifecycle, idempotency, stress) and their shared setup of the data
 ```
 
 ## Roadmap
@@ -892,7 +949,7 @@ docs/benchmarks.md                    Settlement Job benchmark: environment, met
 - [x] Fraud Worker: rule-based detection
 - [x] Settlement Job: batched file generation with before/after [benchmarks](docs/benchmarks.md)
 - [x] Integration tests with Testcontainers
-- [ ] Load tests with k6 and published results
+- [x] Load tests with k6 and published [results](docs/load-tests.md)
 - [ ] Kubernetes manifests
 
 ## Architecture decisions

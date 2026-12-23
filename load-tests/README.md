@@ -35,6 +35,11 @@ Every run writes its k6 summary to `load-tests/results/<scenario>-<timestamp>.js
 text summary in the console logs. `results/` is ignored by git; the AppHost creates it on start, since k6 does not
 create the folder of a summary file.
 
+The published numbers (Release build, 3 runs of each scenario on a clean database, median) are in
+[docs/load-tests.md](../docs/load-tests.md), with how to reproduce them. The example reports and the measurements
+quoted in the sections below were taken during development with the Debug build (what `aspire run` starts), so they
+are not the published results.
+
 The text summary uses `textSummary` from `https://jslib.k6.io/k6-summary/0.1.0/index.js`, which k6 downloads when the
 script starts, so a run needs internet access (k6 has no built-in module for it).
 
