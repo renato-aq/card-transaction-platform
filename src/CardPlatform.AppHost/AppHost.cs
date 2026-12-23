@@ -42,6 +42,7 @@ AddK6Scenario("k6-smoke", "smoke.js");
 AddK6Scenario("k6-authorize", "authorize.js");
 AddK6Scenario("k6-lifecycle", "lifecycle.js");
 AddK6Scenario("k6-idempotency", "idempotency.js");
+AddK6Scenario("k6-stress", "stress.js");
 
 builder.Build().Run();
 

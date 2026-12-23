@@ -10,6 +10,7 @@ installed.
 | `authorize.js` | `k6-authorize` | Constant-rate authorization: `POST /authorizations` at a fixed arrival rate (default 50/s for 2 min, after a 15 s warm-up), with thresholds on latency, errors and checks |
 | `lifecycle.js` | `k6-lifecycle` | Full cycle: authorize, pause, then capture (80%) or void (20%), at a constant rate of cycles (default 20/s for 2 min, after a 15 s warm-up), with thresholds per step and a check of merchant balances |
 | `idempotency.js` | `k6-idempotency` | Idempotent retries: 30% of the purchases sent 2 or 3 times with the same `Idempotency-Key`, half of them after the first answer and half concurrently with it, at a constant rate (default 20 purchases/s for 2 min, after a 15 s warm-up), with zero divergent answers, latency of first request vs retry, and a check of card balances |
+| `stress.js` | `k6-stress` | Stress: `POST /authorizations` in a staircase of arrival rates (default 25, 50, 100, 200 and 400/s, 1 min each, after a 10 s warm-up), with latency, errors and dropped iterations per stage, and the stage where each threshold starts to fail; it exits `0` when it runs to the end |
 
 ## Running a scenario
 
@@ -17,7 +18,9 @@ installed.
 2. In the Aspire dashboard, find the scenario's resource (e.g. `k6-smoke`). It is not started with the platform
    (`WithExplicitStart`): press **Start**. It waits for `authorization-api` and `ledger-api` to be ready.
 3. Follow the run in the resource's console logs; the resource exits with code `0` when every threshold passes, and
-   with k6's code `99` when one is crossed (the dashboard shows it as `Exited` with exit code 99).
+   with k6's code `99` when one is crossed (the dashboard shows it as `Exited` with exit code 99). `k6-stress` is the
+   exception: it is meant to cross the thresholds, so it judges them per stage in its summary and exits `0` when it
+   runs to the end (see below).
 
 From the terminal, the same with the Aspire CLI:
 
@@ -480,6 +483,133 @@ request at the median (5.6 ms against 15.4 ms). The `http_req_failed` of the con
 answers (539 of its 1438 requests). At `RATE=50` (Debug) the run exits `99`: first requests p95 413 ms and p99 601 ms,
 retries p95 251 ms, `authorize_failed` 1.59% (160 `409 concurrency_conflict`), but still 0 divergent keys, 51 keys
 reprocessed after a `409 concurrency_conflict`, and the balance check passed.
+
+## Stress (`stress.js`)
+
+Finds up to which rate `POST /authorizations` stays within the thresholds on this machine and how it fails past it:
+latency, `503 ledger_unavailable` (ADR 0009) or `409 concurrency_conflict` (ADR 0006). One k6 scenario, `stress`, with
+the `ramping-arrival-rate` executor in a staircase: a warm-up at the first rate, then each rate of `STAGES` held for
+`STAGE_DURATION`, with jumps of `0s` between stages. Each iteration is the purchase of `authorize.js` (new
+`Idempotency-Key`, `AMOUNT` on the next card of the pool, checks `201` and `approved`).
+
+| Variable           | Default              | Meaning                                                              |
+|--------------------|----------------------|----------------------------------------------------------------------|
+| `STAGES`           | `25,50,100,200,400`  | Rates of the stages, purchases/s: ascending whole numbers            |
+| `STAGE_DURATION`   | `60s`                | How long each stage is held                                          |
+| `WARMUP`           | `10s`                | Warm-up at the first rate before the first stage (`0s` for none), tagged `stage:warmup` |
+| `REQUEST_TIMEOUT`  | `10s`                | k6's timeout of a request; a request without an answer by then counts as a timeout |
+| `VUS`              | `top rate × 5`       | VUs allocated before the start (`preAllocatedVUs`)                   |
+| `MAX_VUS`          | `top rate × REQUEST_TIMEOUT` | Most VUs k6 may start (`maxVUs`)                             |
+| `RECOVERY_PROBES`  | `3`                  | `POST /cards` in a row that must answer `201` after the last stage   |
+| `RECOVERY_TIMEOUT` | `2m`                 | How long the teardown waits for them                                 |
+
+`AMOUNT`, `POOL_CARDS` and `POOL_MERCHANTS` work as above; `RATE` and `DURATION` do not apply. A full default run is
+10 s + 5 × 60 s of load, plus the setup (about 3 min) and the recovery.
+
+**Pool.** Sized for the top stage: `ceil(top rate × 60 / 3)` cards (8000 at 400/s), so with the round-robin a card gets
+at most 3 purchases a minute at any stage, and the balance covers the iterations of the warm-up and of every stage
+(`phaseIterations` of each). The setup's timeout is `max(60 s, 0.1 s × cards)` (13m20s at 8000 cards); 8000 cards were
+ready in about 3 min (Debug). k6 gives every VU its own copy of the setup data, and the pool of 8000 cards took about
+4.5 MB a VU (3.7 GB for 800 VUs), so the script keeps only the card ids, packed in one string (about 0.2 MB a VU), and
+picks them with the same round-robin as `pickFromPool`.
+
+**VUs.** `MAX_VUS` covers the top rate with every request waiting the whole `REQUEST_TIMEOUT` (Little's law: 400/s ×
+10 s), so the VUs never cap the rate. `VUS` preallocates the top rate × 5 s, because an arrival-rate executor drops the
+iterations that arrive while it initializes VUs it did not preallocate: with 800 preallocated VUs the 400/s stage
+dropped 3027 iterations although k6 had only 2069 VUs of 4000; with 2000 it dropped none in one run and 434 (1.8%) in
+another, where the stage needed 2187 VUs. The k6 container took about 2.4 GB with 2000 to 2200 VUs, about 1.1 MB a busy
+VU: raise `VUS` up to `MAX_VUS` when the machine has the memory.
+
+**Per stage.** Every iteration takes the stage from the time since the scenario started (an arrival-rate executor
+starts an iteration on schedule or drops it, so the start time is the stage) and sets it as a VU tag
+(`exec.vu.metrics.tags.stage`), so every metric of the iteration carries it: `stage:025` … `stage:400`, zero-padded to
+sort. An iteration is counted in the stage it started in, even if its answer comes after the jump. The summary has, for
+each stage, `http_req_duration`, `http_req_failed`, `checks` and these counters:
+
+| Metric                      | Counts                                                                     |
+|-----------------------------|----------------------------------------------------------------------------|
+| `stress_iterations_started` | Iterations started; ÷ `STAGE_DURATION` is the achieved rate                |
+| `stress_active_vus`         | Gauge of k6's active VUs, sampled at every start; its max is the stage's peak |
+| `authorizations_approved`   | `201` with `status: approved`                                              |
+| `authorizations_declined`   | `201` with `status: declined`, tagged `reason` (`card_blocked` is in the table) |
+| `ledger_unavailable`        | `503` with `code: ledger_unavailable`                                      |
+| `concurrency_conflict`      | `409` with `code: concurrency_conflict`                                    |
+| `request_timeouts`          | No answer within `REQUEST_TIMEOUT` (status 0, k6 error `1050`)             |
+| `server_errors`             | Any other `5xx`                                                            |
+| `other_errors`              | Anything else (other `4xx`, connection errors)                             |
+
+k6's `dropped_iterations` comes from the executor with the `scenario` tag only, so the dropped iterations of a stage
+are estimated as `rate × STAGE_DURATION − started`. At each jump k6 may schedule one iteration less than that, so the
+estimate is shown as `0` when k6's own total (printed below the table) is `0`, and otherwise it may be a few iterations
+high. Dropped iterations mean the rate was not held, and the peak VUs say why: below `MAX_VUS`, k6 itself could not
+keep up (it was initializing VUs beyond `VUS`, when the peak is above `VUS`, or it ran out of CPU); at `MAX_VUS`, the
+platform was so slow that the VUs ran out.
+
+**Thresholds.** Crossing them is the goal, so they do not fail or abort the run. Each stage is judged in the summary
+against the thresholds of `authorize.js`: p95 < 250 ms, p99 < 500 ms and `http_req_failed` < 1%. The summary prints
+the first stage over each threshold and the **knee**: the highest stage before the first one over any threshold
+(`none` when the first stage already crosses one). The thresholds in `options` are only the never-failing `>=0` kind,
+so that k6 prints the per-stage sub-metrics, plus two that fail the run: `http_reqs{scenario:stress}` `count>0` (a
+broken script) and `platform_recovered` `rate==1` (below).
+
+**Recovery.** After the last stage the `teardown` sends `POST /cards` (Authorization → Ledger) one at a time, until
+`RECOVERY_PROBES` in a row answer `201` or `RECOVERY_TIMEOUT` runs out, and records the time until the first of them
+(`recovery_duration`) and the failed probes (`recovery_probes_failed`, tagged `status` and `code`). The time is
+measured from the start of the teardown, which k6 runs only after the in-flight iterations of the last stage have
+drained (up to `REQUEST_TIMEOUT`), not from the end of the last stage. The stress leaves the Ledger client's circuit
+breaker open, and it does not move to half-open by itself: with Polly the first request after the 5 s break is the
+trial, and concurrent requests are rejected with `503 ledger_unavailable` until it finishes, so without traffic the
+breaker stays open indefinitely. Without the teardown, a `k6-smoke` started about 90 s after the stress failed its
+setup: of its two concurrent `POST /cards` one passed and the other got `503`. That is a platform finding for the
+report: after an overload, a client's first burst of concurrent requests loses all but one of them, however long after
+it comes. With the teardown, the probes close the circuit, and a platform that does not answer within
+`RECOVERY_TIMEOUT` fails the run with `99`.
+
+The per-stage results also go to the JSON file, under `stress` (`stages`, `firstFailing`, `knee`, `droppedTotal`,
+`recovered`, …), for the report of the results. A stage that started no iteration (an interrupted run) is not judged:
+k6 reports p95 `0` and rate `0` for its empty sub-metrics, so the table shows `n/a` in the three threshold columns
+(its p50/p95/p99/max, failed % and peak VUs still print as zeros), its `passes` and `withinThresholds` are `null`, and
+it counts for neither `firstFailing` nor the knee.
+
+### Reading the summary
+
+From the last run at the defaults (Debug build), which exited with `0`; a `k6-smoke` started right after it passed:
+
+```
+Stress (stages of 60s, warm-up 10s at 25/s, request timeout 10s, 8000 cards, 10 merchants)
+  stage  target/s  achieved/s  dropped  approved/s  p50 ms  p95 ms  p99 ms  max ms  failed    503  409  timeout  5xx  other  blocked  peak VUs  p95<250  p99<500  failed<1%
+    025        25       25.00        0       24.93      15     388     609     933   0.27%      0    4        0    0      0        0        22     FAIL     FAIL         ok
+    050        50       50.00        0       48.22      12     442     658     879   3.57%      0  107        0    0      0        0        31     FAIL     FAIL       FAIL
+    100       100       99.98        1       66.30      12    2026    2498    3598  33.69%   1607  414        0    0      0        0       283     FAIL     FAIL       FAIL
+    200       200      199.98        1       13.45      12    2009    2638    7101  93.27%  11104   88        0    0      0        0       517     FAIL     FAIL       FAIL
+    400       400      392.77      434        1.28    1261    5004    6836   10036  99.67%  23482    3        4    0      0        0      2187     FAIL     FAIL       FAIL
+  first stage over p95 < 250 ms: 25/s, p99 < 500 ms: 25/s, http_req_failed < 1%: 50/s
+  highest stage within every threshold (the knee): none
+  dropped iterations: 434 in k6's count (warm-up included)
+  VUs: peak active 2187, allocated 2188 (2000 preallocated, MAX_VUS 4000)
+  recovery:    answering 3.0s after the teardown started (3 failed probes of POST /cards)
+  pool setup:  176.2s
+```
+
+The teardown logged `Platform answering 3.0s after the teardown started. Failed probes: 3 x 503 ledger_unavailable.`
+In this run the first stage already crosses the latency thresholds, but the 25/s stage was noisy across runs: p95 119
+ms (within every threshold) in a first run, interrupted during the 50/s stage, with 800 preallocated VUs; 287 ms in a
+run with 800 VUs; about 390 ms in the two runs with 2000 VUs. At 20/s, `idempotency.js` stayed within every threshold
+(first request p95 147 ms, p99 272 ms), and so did a short stress with `STAGES=5,10,20` (10 s stages). `lifecycle.js`
+at 20 cycles/s crossed its thresholds (authorize p95 390.1 ms, p99 564.0 ms, capture 1.52% failed), but it sends about
+two writes per cycle, so it is not directly comparable. So the knee is around 20 to 25/s in Debug on this machine,
+with a caveat: the 20/s evidence comes from smaller pools (400 cards) and short stages, not from runs after an
+8000-card setup. Likely confounders: the 25/s stage runs right after a 3-minute setup (warm-up), the runs were
+consecutive on the same Postgres volume, 2000 preallocated VUs took about 2.4 GB on the same machine, and the build is
+Debug. Lower stages, e.g.
+`STAGES=10,15,20,25,30,40`, locate it. From 100/s on the platform fails mostly with `503 ledger_unavailable`,
+in bursts as the Ledger client's circuit breaker opens, and the approved purchases per second fall as the rate goes up
+(66/s at 100/s, 13/s at 200/s, about 1/s at 400/s); the `409`s of the hot `holds` account peak at 50 to 100/s and fall
+when the breaker keeps the requests from the Ledger. The 434 dropped iterations of the 400/s stage are k6's: the
+latency there (p95 5 s) needed 2187 VUs, more than the 2000 preallocated, and k6 dropped iterations while it
+initialized the rest; the `1` of the 100 and 200 stages is the rounding at the jumps. From 50/s up, the three complete
+runs at the default stages (one with `VUS=800`, two with the default 2000) gave the same picture, with the 400/s
+stage's p95 between 2.9 s and 7.3 s.
 
 ## Adding a scenario
 

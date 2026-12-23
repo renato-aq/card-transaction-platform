@@ -10,7 +10,7 @@ import { authorizationApiUrl, ledgerApiUrl } from './config.js';
 export const currency = 'BRL';
 
 // At most this many approved purchases per card per minute (velocity rule: 5 in (t - 1 min, t]).
-const purchasesPerCardPerMinute = 3;
+export const purchasesPerCardPerMinute = 3;
 
 // Each card's balance covers its expected purchases times this factor.
 const balanceFactor = 2;
