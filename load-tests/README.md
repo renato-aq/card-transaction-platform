@@ -9,6 +9,7 @@ installed.
 | `smoke.js` | `k6-smoke` | 1 VU, 5 iterations on a minimal pool (2 cards, 1 merchant): reads a card back and authorizes a purchase, with checks |
 | `authorize.js` | `k6-authorize` | Constant-rate authorization: `POST /authorizations` at a fixed arrival rate (default 50/s for 2 min, after a 15 s warm-up), with thresholds on latency, errors and checks |
 | `lifecycle.js` | `k6-lifecycle` | Full cycle: authorize, pause, then capture (80%) or void (20%), at a constant rate of cycles (default 20/s for 2 min, after a 15 s warm-up), with thresholds per step and a check of merchant balances |
+| `idempotency.js` | `k6-idempotency` | Idempotent retries: 30% of the purchases sent 2 or 3 times with the same `Idempotency-Key`, half of them after the first answer and half concurrently with it, at a constant rate (default 20 purchases/s for 2 min, after a 15 s warm-up), with zero divergent answers, latency of first request vs retry, and a check of card balances |
 
 ## Running a scenario
 
@@ -315,6 +316,170 @@ Balance check of 5 merchants (all phases): PASSED
 Events expected on the authorizations topic (all phases): 5333
   pool setup:  8.6s
 ```
+
+## Idempotent retries (`idempotency.js`)
+
+A POS that gets no answer sends the same purchase again with the same `Idempotency-Key` (ADR 0008). This scenario does
+that under load and shows that a retry returns the same response and never places a second hold, and how much a retry
+costs next to a new purchase. Purchases start at a constant arrival rate on the pool, in a `warmup` scenario and then
+the measured `idempotency` scenario, as in `authorize.js` (same round-robin offset and pool sizing). Each iteration is
+**one purchase (one key)**, sent in one of three modes:
+
+- `single`: one request, as in `authorize.js`;
+- `sequential`: 2 or 3 requests, each one `RETRY_PAUSE` after the answer of the previous one (a retry after a timeout);
+- `concurrent`: 2 or 3 requests in one `http.batch`, so the retries race the first request for the key's claim.
+
+The mode is deterministic per global iteration (across both phases), as the void of `lifecycle.js`: iteration `i`
+retries when the fractional part of `i × 0.618…` is below `RETRY_RATIO`, and is concurrent when it is below
+`RETRY_RATIO × CONCURRENT_RATIO`; a second sequence, `i × 0.414…` (√2 − 1), sends `THIRD_SEND_RATIO` of the retried
+purchases 3 times instead of 2. Caveat: per card the sequences drift slowly when `POOL_CARDS × 0.618…` is almost a whole
+number (1000 cards, the pool at 50/s: `0.034` a purchase), so with that pool some cards retry every purchase and others
+never; the global ratios and the balance check stay correct.
+
+| Variable               | Default            | Meaning                                                              |
+|------------------------|--------------------|----------------------------------------------------------------------|
+| `RATE`                 | `20`               | Purchases (keys) per second, a whole number; retries come on top     |
+| `DURATION`             | `2m`               | Duration of the measured phase                                       |
+| `WARMUP`               | `15s`              | Duration of the warm-up (`0s` for none)                              |
+| `RETRY_RATIO`          | `0.3`              | Share of the purchases sent more than once (0 to 1)                  |
+| `CONCURRENT_RATIO`     | `0.5`              | Share of the retried purchases sent concurrently; the rest are sequential |
+| `THIRD_SEND_RATIO`     | `0.5`              | Share of the retried purchases sent 3 times; the rest are sent twice |
+| `RETRY_PAUSE`          | `0.1s`             | Pause before a sequential retry                                      |
+| `IN_PROGRESS_PAUSE`    | `0.1s`             | Pause before sending again a request answered `409 idempotency_request_in_progress` |
+| `IN_PROGRESS_ATTEMPTS` | `20`               | Most answers in progress a request accepts before giving up          |
+| `BALANCE_SAMPLE`       | `min(20, cards)`   | Cards whose balance the teardown checks (the first ones of the pool) |
+| `VUS`                  | `max(10, RATE × 2)`| VUs allocated before the start, per phase                            |
+| `MAX_VUS`              | `VUS × 4`          | Most VUs k6 may start per phase                                      |
+
+`AMOUNT`, `POOL_CARDS` and `POOL_MERCHANTS` work as above. At the defaults the run is about 1.7 requests per purchase
+(about 34 requests/s). The default rate is `lifecycle.js`'s: a retry does not call the Ledger, but the first requests
+still do, and at 50/s the Debug build crosses the latency thresholds (see below).
+
+**Velocity.** A retry is the same authorization: the Authorization processes a key once and replays the stored response
+afterwards, so it writes one `authorization.approved` event per key, and the Fraud Worker records purchases by
+authorization id (`RecordApprovedPurchaseHandler`, a known id is `AlreadyRecorded`). The velocity rule therefore counts
+keys, and the pool's 3 purchases per card per minute hold, although a card gets more requests than that.
+
+### What the API does with a repeated key
+
+Checked in the code before writing the checks (ADR 0008 describes the same):
+
+- **The first answer and every replay are the same text.** `AuthorizationEndpoints.AuthorizePurchaseAsync` always
+  writes the `StoredResponse`'s body with `TypedResults.Text(body, "application/json")` and its status code, and
+  rebuilds `Location` from the reserved authorization id. The body is serialized once
+  (`AuthorizationResponseFactory.Create`), saved as `text` with the key, and a replay returns that column
+  (`IdempotencyKeyStore.FindAsync`). So 2xx answers of one key are compared **byte for byte**: status, body and
+  `Location`; the `id` in the body is also compared once parsed, as its own check.
+- **A concurrent request with the key answers `409` `idempotency_request_in_progress`.** The claim is one
+  `INSERT … ON CONFLICT DO UPDATE … WHERE` statement (`IdempotencyKeyStore.TryClaimAsync`). A request that gets no row
+  back is resolved by `IdempotentAuthorizePurchaseHandler.ResolveUnclaimedAsync`: a different request hash is `422`
+  `idempotency_key_reused`, a stored response is returned as it is, and anything else (another request holds a live
+  claim, or released it in the meantime) is `409` `idempotency_request_in_progress` (`Error.Conflict`). The client tries
+  again later, so the script sends such a request again after `IN_PROGRESS_PAUSE`, until it gets a final answer (at
+  most `IN_PROGRESS_ATTEMPTS`), and only final answers are compared. In the default run a concurrent retry got
+  `409 in progress` about once on average (539 for 540 concurrent retries) and then the stored response.
+- **Failures are not stored.** A failure of the purchase ends the claim (`EndClaimAsync`): `400`/`404` delete the key,
+  anything else (`503` `ledger_unavailable`, `409` `concurrency_conflict` from the Ledger, an exception) only releases
+  the claim, keeping the hash and the reserved authorization id. The next request with the key processes the purchase
+  again with the same id and hold id, so a `409 concurrency_conflict` followed by a `201` for the same key is
+  legitimate. It is counted as **reprocessed**, not as divergent.
+
+The behaviour matches ADR 0008; no divergence was found.
+
+### Checks and metrics
+
+Per key, after every request of it has a final answer:
+
+- `authorize: status 201` and `authorize: approved` on the key's first 2xx answer (a key rescued by a retry passes);
+- for retried keys: `retry: final answer for every request`, `retry: same status, body and Location as the first
+  answer`, `retry: same authorization id` and `retry: no failure after a stored answer` (sequential mode only: once a
+  response is stored, a later request must get it, not an error; concurrent answers have no order).
+
+A key is **divergent** (`idempotency_divergent`, every phase) when two of its 2xx answers differ in status, body,
+`Location` or `id`, when a request gets `422 idempotency_key_reused` (the body is always the same), or when a
+sequential request fails after a 2xx. Its threshold is `count==0`.
+
+Every request is tagged `attempt` (`first` for the first request of a key, `retry` for the others, including the ones
+sent again after `409 in progress`) and `mode` (`single`, `sequential` or `concurrent`); in a concurrent batch `first`
+is the first request of the batch, though any of them may win the claim.
+
+| Metric                    | Counts (measured phase unless said)                                       |
+|---------------------------|---------------------------------------------------------------------------|
+| `idempotency_keys`        | Keys, tagged `mode`                                                       |
+| `idempotency_in_progress` | `409 idempotency_request_in_progress` answers, tagged `mode`              |
+| `idempotency_unresolved`  | Requests still in progress after `IN_PROGRESS_ATTEMPTS`                   |
+| `idempotency_reprocessed` | Keys with a failure that is not stored and a 2xx from a later (or concurrent) request |
+| `idempotency_divergent`   | Divergent keys (every phase); must be 0                                   |
+| `authorize_failed`        | Rate of answers that are not `201`, leaving out `409 in progress`         |
+| `authorizations_approved`, `authorizations_declined` | Keys by outcome                                 |
+| `concurrency_conflict`, `ledger_unavailable` | `409 concurrency_conflict` and `503 ledger_unavailable` answers |
+
+**Thresholds.** Latency on the measured phase, apart for first requests and retries:
+`http_req_duration{scenario:idempotency,attempt:first}` and `{…,attempt:retry}` p95 < 250 ms and p99 < 500 ms.
+Errors: `http_req_failed` counts every `409`, including the expected `409 in progress` of the concurrent mode, so the
+error threshold is `authorize_failed{scenario:idempotency}` < 1%, which counts every other non-`201` answer
+(`409 concurrency_conflict` and `503` included). `http_req_failed` < 1% stays as a threshold on the modes where no
+request races the claim (`mode:single` and `mode:sequential`); for the concurrent mode it is only reported. `checks`
+> 99%, `idempotency_divergent` == 0 and the balance check below. They are not tuned to fit a result.
+
+### Balance check of the cards
+
+Every run creates its cards and loads each one with the pool's `cardBalance`, and a hold debits the card's account
+(ADR 0007), so a card's debit is `loaded − balance`. It must be **one `AMOUNT` per key approved**, never per request.
+As in `lifecycle.js`:
+
+- every iteration knows its card's index (`iteration % cards`). For the first `BALANCE_SAMPLE` cards it counts the keys
+  (`card_keys`), the retried keys (`card_retried_keys`) and the requests (`card_requests`), and, when the key's
+  outcome is `201 approved`, `card_approved` and `AMOUNT` in cents on `card_balance_diff{card:<index>}`. A key without
+  any 2xx whose requests got no answer, a `5xx` or stayed in progress has an **unknown outcome**
+  (`card_unknown`): the hold may have been placed (ADR 0009);
+- the `teardown` reads each sampled card's balance (`GET /accounts/{ledgerAccountId}/balance`) into
+  `card_balance{card:<index>}` and adds `balance − loaded` in cents to `card_balance_diff`, whose `count==0` threshold
+  fails the run when a card lost more (or less) than its approved keys. A balance that cannot be read adds 1 cent;
+- `handleSummary` writes the comparison to the JSON file under `balance_check` and prints it: `match`, `MISMATCH`,
+  `inconclusive (within range)` with keys of unknown outcome, or `not read`.
+
+### Reading the summary
+
+From a run at the default rate (Debug build, 20 purchases/s), which exited with `0`:
+
+```
+Idempotent retries (measured phase, without setup and warm-up)
+  target:      20 purchases/s for 120s (warm-up 15s), 30% retried (50% of them concurrent, 50% sent 3 times), 400 cards, 10 merchants
+  achieved:    20.01 purchases/s (2401 iterations, 0 dropped), 4019 requests
+  keys:        single 1680, sequential 361, concurrent 360
+Latency
+  first request      p50 15.4 ms, p95 146.8 ms, p99 272.0 ms, max 487.5 ms (2401 requests)
+  retry              p50 5.6 ms, p95 96.5 ms, p99 201.1 ms, max 356.9 ms (1618 requests)
+    sequential retry p50 4.4 ms, p95 82.7 ms, p99 187.0 ms, max 356.9 ms
+    concurrent retry p50 6.6 ms, p95 100.9 ms, p99 203.6 ms, max 315.1 ms
+  first, no retry    p50 15.9 ms, p95 149.6 ms, p99 270.6 ms, max 487.5 ms
+Errors
+  authorize_failed           0.00% (4019 requests)
+  http_req_failed (all)      13.41% (4019 requests)
+  http_req_failed single     0.00% (1680 requests)
+  http_req_failed sequential 0.00% (901 requests)
+  http_req_failed concurrent 37.48% (1438 requests)
+Idempotency
+  divergent keys (all phases):  0
+  409 in progress answers:      539 (single 0, sequential 0, concurrent 539), 0 still in progress after 20 attempts
+  reprocessed after a failure:  0
+Outcomes (per key)
+  authorized:  2401 approved, 0 declined
+  409 concurrency_conflict: 0 answers
+  503 ledger_unavailable:   0 answers
+  checks:      100.00% passed
+Balance check of 20 cards (all phases, loaded with 140): PASSED
+  card 0: 7 keys (4 retried), 18 requests, 7 approved x 10 = 70, debit 70 -> match
+  ...
+  pool setup:  7.5s
+```
+
+A replay is answered from `idempotency_keys` without calling the Ledger, so a retry costs about a third of a first
+request at the median (5.6 ms against 15.4 ms). The `http_req_failed` of the concurrent mode is the `409 in progress`
+answers (539 of its 1438 requests). At `RATE=50` (Debug) the run exits `99`: first requests p95 413 ms and p99 601 ms,
+retries p95 251 ms, `authorize_failed` 1.59% (160 `409 concurrency_conflict`), but still 0 divergent keys, 51 keys
+reprocessed after a `409 concurrency_conflict`, and the balance check passed.
 
 ## Adding a scenario
 

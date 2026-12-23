@@ -16,6 +16,7 @@ import {
   pickFromPool,
   poolSizing,
   positiveInteger,
+  ratio,
   setupPool,
 } from './lib/pool.js';
 import { summaryFor } from './lib/summary.js';
@@ -341,12 +342,4 @@ function report(data) {
 
 function round2(value) {
   return Math.round(value * 100) / 100;
-}
-
-function ratio(name, fallback) {
-  const value = __ENV[name] === undefined ? fallback : Number(__ENV[name]);
-  if (!(value >= 0 && value <= 1)) {
-    throw new Error(`${name} must be a number from 0 to 1, got ${__ENV[name] ?? fallback}.`);
-  }
-  return value;
 }

@@ -197,6 +197,15 @@ export function positiveInteger(name, fallback) {
   return value;
 }
 
+// A share from 0 to 1 (e.g. VOID_RATIO), from the environment or `fallback`.
+export function ratio(name, fallback) {
+  const value = __ENV[name] === undefined ? fallback : Number(__ENV[name]);
+  if (!(value >= 0 && value <= 1)) {
+    throw new Error(`${name} must be a number from 0 to 1, got ${__ENV[name] ?? fallback}.`);
+  }
+  return value;
+}
+
 // Seconds of a k6-style duration: 90s, 2m, 1h or a combination such as 1m30s. A unit is required: k6 itself reads a
 // bare number as milliseconds, so the scenarios pass `${seconds}s` to k6, never the variable as given.
 export function parseDuration(name, text) {
