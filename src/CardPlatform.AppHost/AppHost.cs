@@ -39,10 +39,13 @@ builder.AddDotnetProject("settlement-job", "../CardPlatform.Settlement.Job")
 
 // Load tests (k6): one container per scenario, started on demand from the Aspire dashboard.
 AddK6Scenario("k6-smoke", "smoke.js");
+AddK6Scenario("k6-authorize", "authorize.js");
 
 builder.Build().Run();
 
-// Runs a load-tests/ script in a pinned grafana/k6 container against the APIs.
+// Runs a load-tests/ script in a pinned grafana/k6 container against the APIs. The keys of the LoadTests
+// configuration section become environment variables of the script, e.g. LoadTests__RATE=20 in the AppHost's
+// environment gives RATE=20.
 IResourceBuilder<ContainerResource> AddK6Scenario(string name, string script)
 {
     var loadTests = Path.GetFullPath(Path.Combine(builder.AppHostDirectory, "../../load-tests"));
@@ -57,5 +60,12 @@ IResourceBuilder<ContainerResource> AddK6Scenario(string name, string script)
         .WaitFor(authorizationApi)
         .WithReference(ledgerApi)
         .WaitFor(ledgerApi)
+        .WithEnvironment(context =>
+        {
+            foreach (var setting in builder.Configuration.GetSection("LoadTests").GetChildren())
+            {
+                context.EnvironmentVariables[setting.Key] = setting.Value ?? string.Empty;
+            }
+        })
         .WithExplicitStart();
 }

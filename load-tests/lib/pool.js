@@ -29,13 +29,20 @@ const jsonParams = { headers: { 'Content-Type': 'application/json' }, tags: { ph
 const poolSetupDuration = new Trend('pool_setup_duration', true);
 
 // Sizing of the pool for a scenario. The scenario passes its defaults; the environment overrides them:
-// RATE (purchases/s), DURATION (e.g. 30s, 2m, 1h), AMOUNT (of every purchase), POOL_CARDS and POOL_MERCHANTS.
-// `purchases` (total purchases of the run) defaults to rate x duration; `cards` defaults to rate x 60 / 3.
+// RATE (purchases/s), DURATION (e.g. 30s, 2m, 1h), WARMUP (warm-up at the same rate before DURATION, e.g. 15s, 0s
+// for none), AMOUNT (of every purchase), POOL_CARDS and POOL_MERCHANTS.
+// `purchases` (total purchases of the run) defaults to the iterations of warm-up + duration (see phaseIterations);
+// `cards` defaults to rate x 60 / 3.
 export function poolSizing(defaults = {}) {
   const rate = positiveNumber('RATE', defaults.rate ?? 10);
-  const durationSeconds = parseDuration(__ENV.DURATION ?? defaults.duration ?? '2m');
+  const durationSeconds = parseDuration('DURATION', __ENV.DURATION ?? defaults.duration ?? '2m');
+  if (!(durationSeconds > 0)) {
+    throw new Error(`DURATION must be longer than zero, got ${__ENV.DURATION ?? defaults.duration}.`);
+  }
+  const warmupSeconds = parseDuration('WARMUP', __ENV.WARMUP ?? defaults.warmup ?? '0s');
   const amount = positiveNumber('AMOUNT', defaults.amount ?? 10);
-  const purchases = defaults.purchases ?? Math.ceil(rate * durationSeconds);
+  const purchases =
+    defaults.purchases ?? phaseIterations(rate, warmupSeconds) + phaseIterations(rate, durationSeconds);
   const cards = positiveInteger(
     'POOL_CARDS',
     defaults.cards ?? Math.max(1, Math.ceil((rate * 60) / purchasesPerCardPerMinute)),
@@ -43,7 +50,13 @@ export function poolSizing(defaults = {}) {
   const merchants = positiveInteger('POOL_MERCHANTS', defaults.merchants ?? 10);
   const purchasesPerCard = Math.ceil(purchases / cards);
   const cardBalance = Math.round(purchasesPerCard * amount * balanceFactor * 100) / 100;
-  return { rate, durationSeconds, amount, purchases, cards, merchants, purchasesPerCard, cardBalance };
+  return { rate, durationSeconds, warmupSeconds, amount, purchases, cards, merchants, purchasesPerCard, cardBalance };
+}
+
+// Iterations a constant-arrival-rate phase of `seconds` at `rate` may start: k6 starts one more than rate x duration
+// (751 for 50/s x 15 s), so this errs high; 0 for a phase that does not run.
+export function phaseIterations(rate, seconds) {
+  return seconds > 0 ? Math.ceil(rate * seconds) + 1 : 0;
 }
 
 // Creates the pool described by `sizing` (from poolSizing) and returns it as setup data:
@@ -66,10 +79,12 @@ export function setupPool(sizing) {
   return { sizing, settlementAccountId: settlement.id, merchantAccountIds, cards };
 }
 
-// Card and merchant of the current iteration, in round-robin by the iteration number of the whole test, so the
-// purchases of a card are evenly spaced.
-export function pickFromPool(pool) {
-  const iteration = exec.scenario.iterationInTest;
+// Card and merchant of the current iteration, in round-robin by the iteration number of the scenario plus `offset`, so
+// the purchases of a card are evenly spaced. exec.scenario.iterationInTest restarts at 0 in every scenario: a scenario
+// that follows another one (e.g. the measured phase after a warm-up) passes the iterations before it as `offset`, so
+// the round-robin carries on instead of starting over at the first card.
+export function pickFromPool(pool, offset = 0) {
+  const iteration = exec.scenario.iterationInTest + Math.ceil(offset);
   return {
     card: pool.cards[iteration % pool.cards.length],
     merchantAccountId: pool.merchantAccountIds[iteration % pool.merchantAccountIds.length],
@@ -177,16 +192,14 @@ function positiveInteger(name, fallback) {
   return value;
 }
 
-// Seconds of a k6-style duration: 90, 90s, 2m, 1h or a combination such as 1m30s.
-function parseDuration(text) {
+// Seconds of a k6-style duration: 90s, 2m, 1h or a combination such as 1m30s. A unit is required: k6 itself reads a
+// bare number as milliseconds, so the scenarios pass `${seconds}s` to k6, never the variable as given.
+function parseDuration(name, text) {
   const units = { h: 3600, m: 60, s: 1 };
   const trimmed = String(text).trim();
-  if (/^\d+(\.\d+)?$/.test(trimmed)) {
-    return Number(trimmed);
-  }
-  const parts = trimmed.match(/^(\d+(\.\d+)?[hms])+$/) ? trimmed.match(/\d+(\.\d+)?[hms]/g) : null;
+  const parts = /^(\d+(\.\d+)?[hms])+$/.test(trimmed) ? trimmed.match(/\d+(\.\d+)?[hms]/g) : null;
   if (!parts) {
-    throw new Error(`DURATION must look like 30s, 2m or 1h, got ${text}.`);
+    throw new Error(`${name} must look like 30s, 2m or 1h, got ${text}.`);
   }
   return parts.reduce((total, part) => total + parseFloat(part) * units[part.slice(-1)], 0);
 }
