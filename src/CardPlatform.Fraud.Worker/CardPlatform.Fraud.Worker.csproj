@@ -4,6 +4,9 @@
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <ContainerRepository>card-platform/fraud-worker</ContainerRepository>
+    <!-- The Worker SDK would pick the runtime image, but ServiceDefaults references Microsoft.AspNetCore.App. -->
+    <ContainerBaseImage>mcr.microsoft.com/dotnet/aspnet:10.0</ContainerBaseImage>
     <UserSecretsId>dotnet-CardPlatform.Fraud.Worker-48ace442-c07f-43c3-8bee-bee3e97f0e3a</UserSecretsId>
   </PropertyGroup>
 

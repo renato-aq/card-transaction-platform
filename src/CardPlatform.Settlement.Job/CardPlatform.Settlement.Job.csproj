@@ -4,6 +4,9 @@
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <ContainerRepository>card-platform/settlement-job</ContainerRepository>
+    <!-- The Worker SDK would pick the runtime image, but ServiceDefaults references Microsoft.AspNetCore.App. -->
+    <ContainerBaseImage>mcr.microsoft.com/dotnet/aspnet:10.0</ContainerBaseImage>
     <UserSecretsId>dotnet-CardPlatform.Settlement.Job-33a28d72-f166-4d9c-88f7-eae6f08badac</UserSecretsId>
   </PropertyGroup>
 
