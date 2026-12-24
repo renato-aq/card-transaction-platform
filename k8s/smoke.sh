@@ -28,7 +28,7 @@
 #                   group still rebalancing after a rollout does not fail the smoke)
 #   SMOKE_ATTEMPTS  attempts of a request answered with a retryable error (default: 5)
 #
-# Requires kubectl, curl and jq.
+# Requires kubectl, curl, jq and uuidgen.
 set -euo pipefail
 
 namespace="${KUBE_NAMESPACE:-card-platform}"
@@ -43,7 +43,7 @@ if [[ -n "${KUBE_CONTEXT:-}" ]]; then
   kube+=(--context "$KUBE_CONTEXT")
 fi
 
-for tool in kubectl curl jq; do
+for tool in kubectl curl jq uuidgen; do
   if ! command -v "$tool" > /dev/null 2>&1; then
     echo "$tool is required but was not found." >&2
     exit 1
@@ -88,6 +88,8 @@ seconds_between() {
 # named $2.
 forward() {
   local service="$1" variable="$2" log="$work_dir/forward-$1.log" port="" waited=0
+  # Created here, not by the backgrounded kubectl, so the first read below never finds it missing.
+  : > "$log"
   "${kube[@]}" port-forward "service/$service" ":80" --address 127.0.0.1 > "$log" 2>&1 &
   forward_pids+=("$!")
   while [[ -z "$port" ]]; do
