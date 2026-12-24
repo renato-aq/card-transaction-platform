@@ -105,8 +105,9 @@ tags are pinned.
 
 ## Consequences
 
-- The whole platform starts on a local cluster with one `kubectl apply -k`, after building the images, and nothing
-  beyond `kubectl` and the .NET SDK is needed to build and deploy it.
+- The whole platform starts on a local cluster with one `kubectl apply -k`, after building the images. Building and
+  deploying it needs `kubectl`, the .NET SDK and a container runtime, since the SDK publishes the images into the
+  local Docker daemon; `k8s/settle.sh` and `k8s/smoke.sh` also need `jq`, and the smoke test `curl` and `uuidgen`.
 - The topology is now declared in two places, the AppHost and the manifests: a new service, setting or dependency has
   to be added to both, and nothing keeps them in sync but review.
 - The images carry the fixed tag `local`, so rebuilding them does not change the Deployments: the pods must be
