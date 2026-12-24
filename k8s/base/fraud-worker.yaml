@@ -1,0 +1,63 @@
+# No probe and no Service (ADR 0015): the worker has no HTTP endpoint, and a fatal error of its
+# Kafka consumer stops the process, so Kubernetes restarts the container.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fraud-worker
+  labels:
+    app.kubernetes.io/name: fraud-worker
+spec:
+  # The replica count is set by the overlay.
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fraud-worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: fraud-worker
+    spec:
+      # No *_SERVICE_HOST/*_PORT variables from the other Services (e.g. KAFKA_PORT): the worker
+      # gets only the configuration listed below.
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1654
+        runAsGroup: 1654
+        seccompProfile:
+          type: RuntimeDefault
+      # Applies the migrations before the worker starts (ADR 0015). Fails and is restarted until
+      # PostgreSQL answers.
+      initContainers:
+        - name: migrate
+          image: card-platform/fraud-worker
+          args: ["migrate"]
+          env: &env
+            - name: DOTNET_ENVIRONMENT
+              value: Production
+            - name: ConnectionStrings__frauddb
+              valueFrom:
+                secretKeyRef:
+                  name: connection-strings
+                  key: ConnectionStrings__frauddb
+            - name: ConnectionStrings__kafka
+              valueFrom:
+                configMapKeyRef:
+                  name: platform-config
+                  key: ConnectionStrings__kafka
+          securityContext: &containerSecurityContext
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources: &resources
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+      containers:
+        - name: fraud-worker
+          image: card-platform/fraud-worker
+          env: *env
+          securityContext: *containerSecurityContext
+          resources: *resources

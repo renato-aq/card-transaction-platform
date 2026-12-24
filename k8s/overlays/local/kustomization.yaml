@@ -2,7 +2,8 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
 # The only transformation applied to the whole overlay. No labels with selectors and no name
-# prefix or suffix: later additions only append resources, generators, images and replicas.
+# prefix or suffix: later additions only append resources, generators, images, replicas and
+# patches that target resources by name.
 namespace: card-platform
 
 resources:
@@ -13,3 +14,43 @@ secretGenerator:
   - name: postgres-credentials
     literals:
       - password=local-dev-only-postgres
+  # FOR LOCAL DEVELOPMENT ONLY, with the password above. Each workload references only the key
+  # of its own database.
+  - name: connection-strings
+    literals:
+      - ConnectionStrings__ledgerdb=Host=postgres;Port=5432;Database=ledgerdb;Username=postgres;Password=local-dev-only-postgres
+      - ConnectionStrings__authorizationdb=Host=postgres;Port=5432;Database=authorizationdb;Username=postgres;Password=local-dev-only-postgres
+      - ConnectionStrings__frauddb=Host=postgres;Port=5432;Database=frauddb;Username=postgres;Password=local-dev-only-postgres
+
+# Built into the local Docker daemon by k8s/build-images.sh, which the cluster shares; there is
+# no registry. The tag is mutable: after rebuilding, run kubectl rollout restart.
+images:
+  - name: card-platform/ledger-api
+    newTag: local
+  - name: card-platform/authorization-api
+    newTag: local
+  - name: card-platform/fraud-worker
+    newTag: local
+  - name: card-platform/settlement-job
+    newTag: local
+
+replicas:
+  - name: ledger-api
+    count: 2
+  - name: authorization-api
+    count: 2
+  - name: fraud-worker
+    count: 1
+
+patches:
+  # Use the image already in the local daemon; never try to pull it from a registry.
+  - target:
+      kind: Deployment
+      name: ledger-api|authorization-api|fraud-worker
+    patch: |-
+      - op: add
+        path: /spec/template/spec/initContainers/0/imagePullPolicy
+        value: IfNotPresent
+      - op: add
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: IfNotPresent
