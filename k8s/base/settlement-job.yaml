@@ -1,6 +1,8 @@
-# The settlement files, kept after the job pod is gone. ReadWriteOnce is enough: the CronJob
-# never runs two Jobs at once (Forbid), and on a single-node cluster the pods that mount the
-# claim in turn (a run, then a pod that reads the file) are on the same node anyway.
+# The settlement files, kept after the job pod is gone. ReadWriteOnce is enough on a single-node
+# cluster: every pod that mounts the claim (a run, a pod that reads the file) is on the same node,
+# and ReadWriteOnce allows pods on one node to share it. Forbid keeps only the scheduled runs from
+# overlapping: it does not cover the Jobs created by k8s/settle.sh, so two manual runs (or a manual
+# and a scheduled one) may run, and write to the claim, at the same time.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -40,7 +42,9 @@ spec:
       # A run that hangs (e.g. PostgreSQL unreachable) ends as Failed instead of blocking the
       # next one, which Forbid would skip.
       activeDeadlineSeconds: 1800
-      # Removes the finished Jobs created by k8s/settle.sh, which no history limit covers.
+      # Removes every finished Job a day later. The history limits above cover only the scheduled
+      # runs, which the CronJob owns; k8s/settle.sh strips the owner reference from its Jobs, so
+      # the CronJob neither adopts nor prunes them and this TTL alone removes them.
       ttlSecondsAfterFinished: 86400
       # An invalid command line (exit code 2, ExitCodes.cs) fails the same way on every retry.
       podFailurePolicy:

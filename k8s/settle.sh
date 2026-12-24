@@ -40,11 +40,14 @@ for tool in kubectl jq; do
 done
 
 # The name given to `create job` is replaced by generateName, so the API server picks a unique
-# name for every run. The date, when given, is passed as is: the job validates it.
+# name for every run. The owner reference to the CronJob is removed, so the CronJob controller
+# does not adopt the Job (UnexpectedJob) and its history limits do not prune it: only the
+# ttlSecondsAfterFinished of the template removes it. The date, when given, is passed as is: the
+# job validates it.
 job_name="$(
   "${kube[@]}" create job settlement-job-manual --from=cronjob/settlement-job --dry-run=client -o json \
     | jq --arg date "$date_arg" '
-        del(.metadata.name)
+        del(.metadata.name, .metadata.ownerReferences)
         | .metadata.generateName = "settlement-job-manual-"
         | if $date != "" then
             .spec.template.spec.containers[0].args += ["--date", $date]
