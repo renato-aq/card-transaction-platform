@@ -1,0 +1,110 @@
+# The settlement files, kept after the job pod is gone. ReadWriteOnce is enough on a single-node
+# cluster: every pod that mounts the claim (a run, a pod that reads the file) is on the same node,
+# and ReadWriteOnce allows pods on one node to share it. Forbid keeps only the scheduled runs from
+# overlapping: it does not cover the Jobs created by k8s/settle.sh, so two manual runs (or a manual
+# and a scheduled one) may run, and write to the claim, at the same time.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: settlement-files
+  labels:
+    app.kubernetes.io/name: settlement-job
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
+# The "once a day" case of ADR 0013, created suspended (ADR 0015): it never runs on its own
+# until it is resumed. A run for a given date goes through k8s/settle.sh, which derives a Job
+# from this CronJob and adds --date to its arguments; without --date the job settles yesterday
+# (UTC).
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: settlement-job
+  labels:
+    app.kubernetes.io/name: settlement-job
+spec:
+  suspend: true
+  # Every day at 02:00 UTC, settling the day before.
+  schedule: "0 2 * * *"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: settlement-job
+    spec:
+      backoffLimit: 1
+      # A run that hangs (e.g. PostgreSQL unreachable) ends as Failed instead of blocking the
+      # next one, which Forbid would skip.
+      activeDeadlineSeconds: 1800
+      # Removes every finished Job a day later. The history limits above cover only the scheduled
+      # runs, which the CronJob owns; k8s/settle.sh strips the owner reference from its Jobs, so
+      # the CronJob neither adopts nor prunes them and this TTL alone removes them.
+      ttlSecondsAfterFinished: 86400
+      # An invalid command line (exit code 2, ExitCodes.cs) fails the same way on every retry.
+      podFailurePolicy:
+        rules:
+          - action: FailJob
+            onExitCodes:
+              containerName: settlement-job
+              operator: In
+              values: [2]
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: settlement-job
+        spec:
+          restartPolicy: Never
+          # No *_SERVICE_HOST/*_PORT variables from the other Services: the job gets only the
+          # configuration listed below.
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1654
+            runAsGroup: 1654
+            # Group owner of the volume, so the non-root user can write the file.
+            fsGroup: 1654
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: settlement-job
+              image: card-platform/settlement-job
+              args: ["run", "--output", "/settlement-files"]
+              env:
+                - name: DOTNET_ENVIRONMENT
+                  value: Production
+                - name: ConnectionStrings__ledgerdb
+                  valueFrom:
+                    secretKeyRef:
+                      name: connection-strings
+                      key: ConnectionStrings__ledgerdb
+                - name: OTEL_EXPORTER_OTLP_ENDPOINT
+                  valueFrom:
+                    configMapKeyRef:
+                      name: platform-config
+                      key: OTEL_EXPORTER_OTLP_ENDPOINT
+                - name: OTEL_SERVICE_NAME
+                  value: settlement-job
+              volumeMounts:
+                - name: settlement-files
+                  mountPath: /settlement-files
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 256Mi
+                limits:
+                  cpu: "1"
+                  memory: 512Mi
+          volumes:
+            - name: settlement-files
+              persistentVolumeClaim:
+                claimName: settlement-files

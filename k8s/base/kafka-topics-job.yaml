@@ -1,0 +1,55 @@
+# Provisions the topics outside the application (ADR 0010). Safe to run again: every topic
+# is created with --if-not-exists.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kafka-topics
+  labels:
+    app.kubernetes.io/name: kafka-topics
+spec:
+  # A Job's pod template is immutable. Deleting the finished Job lets a later apply that
+  # changes the template create it again; an apply that changes nothing passes either way.
+  ttlSecondsAfterFinished: 300
+  backoffLimit: 4
+  activeDeadlineSeconds: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kafka-topics
+    spec:
+      restartPolicy: OnFailure
+      # Same reason as in the broker: KAFKA_* variables from Service links would reach the tools.
+      enableServiceLinks: false
+      containers:
+        - name: kafka-topics
+          image: apache/kafka:4.4.0
+          env:
+            - name: BOOTSTRAP_SERVER
+              value: kafka:9092
+            # The CLI tools are JVMs too; keep their heap inside the memory limit.
+            - name: KAFKA_HEAP_OPTS
+              value: -Xmx256m
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              bin=/opt/kafka/bin
+
+              # The Job may start before the broker; wait until it answers.
+              until "$bin/kafka-broker-api-versions.sh" --bootstrap-server "$BOOTSTRAP_SERVER" > /dev/null 2>&1; do
+                echo "Waiting for Kafka at $BOOTSTRAP_SERVER..."
+                sleep 5
+              done
+
+              for topic in authorizations fraud-signals authorizations.dlt fraud-signals.dlt; do
+                "$bin/kafka-topics.sh" --bootstrap-server "$BOOTSTRAP_SERVER" --create --if-not-exists \
+                  --topic "$topic" --partitions 3 --replication-factor 1
+              done
+
+              "$bin/kafka-topics.sh" --bootstrap-server "$BOOTSTRAP_SERVER" --describe
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi

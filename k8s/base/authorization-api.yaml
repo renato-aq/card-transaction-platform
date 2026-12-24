@@ -1,0 +1,118 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: authorization-api
+  labels:
+    app.kubernetes.io/name: authorization-api
+spec:
+  selector:
+    app.kubernetes.io/name: authorization-api
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: authorization-api
+  labels:
+    app.kubernetes.io/name: authorization-api
+spec:
+  # The replica count is set by the overlay.
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: authorization-api
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: authorization-api
+    spec:
+      # No *_SERVICE_HOST/*_PORT variables from the other Services (e.g. KAFKA_PORT): the
+      # Authorization API gets only the configuration listed below.
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1654
+        runAsGroup: 1654
+        seccompProfile:
+          type: RuntimeDefault
+      # Applies the migrations before the API starts (ADR 0015). Fails and is restarted until
+      # PostgreSQL answers; concurrent replicas are serialized by the Npgsql migration lock.
+      initContainers:
+        - name: migrate
+          image: card-platform/authorization-api
+          args: ["migrate"]
+          env: &env
+            - name: ASPNETCORE_ENVIRONMENT
+              value: Production
+            - name: ConnectionStrings__authorizationdb
+              valueFrom:
+                secretKeyRef:
+                  name: connection-strings
+                  key: ConnectionStrings__authorizationdb
+            - name: ConnectionStrings__kafka
+              valueFrom:
+                configMapKeyRef:
+                  name: platform-config
+                  key: ConnectionStrings__kafka
+            - name: Ledger__BaseAddress
+              valueFrom:
+                configMapKeyRef:
+                  name: platform-config
+                  key: Ledger__BaseAddress
+            - name: HealthChecks__ExposeEndpoints
+              valueFrom:
+                configMapKeyRef:
+                  name: platform-config
+                  key: HealthChecks__ExposeEndpoints
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              valueFrom:
+                configMapKeyRef:
+                  name: platform-config
+                  key: OTEL_EXPORTER_OTLP_ENDPOINT
+            - name: OTEL_SERVICE_NAME
+              value: authorization-api
+          securityContext: &containerSecurityContext
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources: &resources
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+      containers:
+        - name: authorization-api
+          image: card-platform/authorization-api
+          ports:
+            - name: http
+              containerPort: 8080
+          env: *env
+          securityContext: *containerSecurityContext
+          # Up to 2 minutes to start; liveness and readiness begin only after it succeeds.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 24
+          livenessProbe:
+            httpGet:
+              path: /alive
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          # /health includes the PostgreSQL check.
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources: *resources
