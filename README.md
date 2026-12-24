@@ -5,8 +5,6 @@
 An event-driven card transaction platform built with **.NET 10** and **.NET Aspire**: real-time authorization,
 a double-entry ledger, asynchronous fraud detection and a high-volume daily settlement batch.
 
-> **Status:** work in progress. See the [roadmap](#roadmap).
-
 ## Architecture
 
 ```mermaid
@@ -55,6 +53,7 @@ AppHost against the public APIs.
 - **OpenTelemetry** (traces, metrics, logs)
 - **xUnit**, WebApplicationFactory, Testcontainers
 - **k6** for load tests, run as containers from the AppHost
+- **Kubernetes** with **Kustomize** manifests, container images built by the .NET SDK (no Dockerfile)
 - **GitHub Actions** CI
 
 ## Getting started
@@ -79,6 +78,8 @@ aspire run
 The Aspire dashboard URL is printed in the console. **Kafka UI** is the `kafka-ui` resource in the dashboard (also the
 `Manage` link of the `kafka` resource, listed by `aspire describe kafka`): it shows the topics, their partitions,
 messages with their keys and headers, and the consumer groups.
+
+To run the same services on a local Kubernetes cluster instead, see [Running on Kubernetes](#running-on-kubernetes).
 
 Run the tests (the Ledger and Authorization API integration tests use [Testcontainers](https://testcontainers.com/) to start a
 real PostgreSQL, so the container runtime must be running; the Authorization integration tests also run the real Ledger
@@ -738,6 +739,152 @@ every time and never placed a second hold. One known limitation came out of the 
 circuit breaker stays open while there is no traffic, so the first concurrent burst afterwards loses all but one
 request; see the document's findings.
 
+## Running on Kubernetes
+
+The same services also run on a local Kubernetes cluster, from hand-written Kustomize manifests in [`k8s/`](k8s)
+([ADR 0015](docs/adr/0015-deploy-the-platform-to-kubernetes-with-kustomize-manifests.md)). Aspire stays the
+development path; on Kubernetes the services run as `Production`, so migrations and topics are explicit deployment
+steps instead of being applied on startup.
+
+Prerequisites:
+
+- [OrbStack](https://orbstack.dev/) with Kubernetes turned on (`orb start k8s`), which creates the `orbstack` context
+  in `kubectl`. Its cluster shares Docker's image store, so locally built images need no registry.
+- [kubectl](https://kubernetes.io/docs/tasks/tools/) (Kustomize is built in), [jq](https://jqlang.org/) and `curl`
+- The [.NET 10 SDK](https://dotnet.microsoft.com/download), to build the images
+
+Build the container images of the four deployables (`card-platform/ledger-api`, `authorization-api`, `fraud-worker`
+and `settlement-job`) with the .NET SDK's `PublishContainer`, for the host's architecture and always tagged `local`:
+
+```bash
+k8s/build-images.sh
+```
+
+Apply the local overlay and wait until the workloads are up and the topics exist:
+
+```bash
+kubectl apply -k k8s/overlays/local
+kubectl -n card-platform wait --for=condition=Available deployment --all --timeout=300s
+kubectl -n card-platform wait --for=condition=Complete job/kafka-topics --timeout=300s
+kubectl -n card-platform get pods
+```
+
+On a cold start every workload starts before PostgreSQL, Kafka and the topics are ready: a `migrate`
+`initContainer` that runs before PostgreSQL answers fails and is restarted until it does, and the consumers get their
+partitions a couple of seconds after the topics Job completes. The whole platform is up in under a minute. The
+`kafka-topics` Job is removed 5 minutes after it finishes, so wait for it right after applying.
+
+What runs in the `card-platform` namespace:
+
+| Resource | Role |
+|---|---|
+| `postgres` StatefulSet | PostgreSQL 18.6, one replica on a persistent volume; an init script creates `ledgerdb`, `authorizationdb` and `frauddb` |
+| `kafka` StatefulSet | Kafka 4.4.0, one KRaft broker and controller on a persistent volume, with topic auto-creation off |
+| `kafka-topics` Job | Waits for the broker and creates `authorizations`, `fraud-signals` and their dead-letter topics (3 partitions each) if they do not exist |
+| `ledger-api` Deployment, 2 replicas | Ledger API behind a Service on port 80; a `migrate` `initContainer` applies its migrations before it starts (the migration lock serializes the replicas); liveness on `/alive`, startup and readiness on `/health` |
+| `authorization-api` Deployment, 2 replicas | Authorization API behind a Service on port 80, with the same `migrate` `initContainer` and probes |
+| `fraud-worker` Deployment, 1 replica | Fraud Worker with its `migrate` `initContainer`; no Service and no probe, since a fatal consumer error stops the process and Kubernetes restarts it |
+| `settlement-job` CronJob | Settlement Job, daily at 02:00 UTC but created suspended; writes to the `settlement-files` persistent volume |
+| `aspire-dashboard` Deployment | Standalone Aspire Dashboard 17.0.1 receiving the OTLP telemetry of every workload; anonymous in the local overlay |
+
+The PostgreSQL password and the connection strings are generated by the overlay's `secretGenerator`.
+
+### Accessing the APIs and the dashboard
+
+The Services are `ClusterIP` and there is no ingress: reach them by port-forward, each in its own terminal. On the
+same ports as under Aspire, the [Ledger API](#ledger-api) and [Authorization API](#authorization-api) examples work
+unchanged against the cluster (stop `aspire run` first, or pick other local ports):
+
+```bash
+kubectl -n card-platform port-forward svc/ledger-api 5211:80
+kubectl -n card-platform port-forward svc/authorization-api 5272:80
+kubectl -n card-platform port-forward svc/aspire-dashboard 18888:18888
+```
+
+`curl http://localhost:5211/health` answers `Healthy`, and the dashboard is at <http://localhost:18888>, with the
+traces, metrics and structured logs of every workload.
+
+### Smoke test
+
+```bash
+k8s/smoke.sh
+```
+
+It opens its own port-forwards to both APIs (on free local ports) and proves, in BRL, every check printing what it
+verified:
+
+- **Purchase and settlement:** opens a settlement account, a merchant and a funded card, authorizes a purchase, repeats
+  it with the same `Idempotency-Key` (identical answer), captures it (the merchant's balance goes up) and runs
+  `k8s/settle.sh` for today (UTC), whose file must have at least one detail.
+- **Fraud loop through Kafka:** five approved purchases within a minute on a second card fire the velocity rule, and
+  the card is `blocked` about 1 to 2 seconds after the fifth: Authorization → `authorizations` → Fraud Worker →
+  `fraud-signals` → Authorization.
+
+It exits with a non-zero code at the first failed check. `KUBE_CONTEXT` and `KUBE_NAMESPACE` select the cluster and
+namespace, `FRAUD_TIMEOUT` (90 s) bounds the wait for the block and `SMOKE_ATTEMPTS` (5) the retries of a retryable
+error.
+
+### Settlement
+
+The CronJob never runs on its own while suspended, and a Job created from a CronJob cannot take arguments, so a run for
+a given date goes through a script that derives a Job from the deployed CronJob, adds `--date`, waits for it and shows
+its log; it exits with a non-zero code if the Job failed:
+
+```bash
+k8s/settle.sh 2026-12-24   # without a date it settles yesterday (UTC)
+```
+
+The file is written to the `settlement-files` persistent volume as `settlement-<yyyyMMdd>-BRL.txt`, and outlives the
+Job's pod. To list the files, start a throwaway pod that mounts the volume:
+
+```bash
+kubectl -n card-platform run settlement-files --rm -i --restart=Never --image=busybox:1.37 \
+  --overrides='{"spec":{"volumes":[{"name":"files","persistentVolumeClaim":{"claimName":"settlement-files"}}],"containers":[{"name":"settlement-files","image":"busybox:1.37","command":["ls","-l","/settlement-files"],"volumeMounts":[{"name":"files","mountPath":"/settlement-files"}]}]}}'
+```
+
+### Rebuilding the images
+
+The tag `local` is mutable, so rebuilding the images does not change the Deployments. Restart them to pick up the new
+build:
+
+```bash
+k8s/build-images.sh
+kubectl -n card-platform rollout restart deployment
+```
+
+The settlement Jobs pick up the new image on their next run.
+
+### Cleaning up
+
+Deleting the namespace removes every resource, including the persistent volumes, so PostgreSQL and Kafka start empty
+on the next apply:
+
+```bash
+kubectl delete namespace card-platform
+```
+
+### Other clusters and limitations
+
+> **Not tested.** On a cluster that does not share Docker's image store, such as [kind](https://kind.sigs.k8s.io/),
+> the images have to be loaded into it after each build, for example
+> `kind load docker-image card-platform/ledger-api:local card-platform/authorization-api:local card-platform/fraud-worker:local card-platform/settlement-job:local`.
+> The overlay's `imagePullPolicy: IfNotPresent` then uses them without a registry.
+
+This is a local deployment, not a production one:
+
+- **PostgreSQL and Kafka are single-node:** one replica each, replication factor 1, data on a single persistent
+  volume.
+- **Development secrets:** the password and connection strings are public literals in the overlay; a real environment
+  needs proper secret management.
+- **No ingress:** the Services are reached only by port-forward, and `/health` and `/alive` are open to anyone inside
+  the cluster.
+
+The CI job `kubernetes-manifests` renders the overlay and validates it with
+[kubeconform](https://github.com/yannh/kubeconform) against the Kubernetes 1.36.5 schemas, and builds the four
+images. The decision, the alternatives rejected (the Helm chart of `aspire publish`, a Helm chart of our own,
+operators) and the consequences are in
+[ADR 0015](docs/adr/0015-deploy-the-platform-to-kubernetes-with-kustomize-manifests.md).
+
 ## Demo
 
 With the platform running (`aspire run`) and the variables of the [Ledger API](#ledger-api) and
@@ -938,6 +1085,12 @@ docs/adr/                             Architecture Decision Records
 docs/benchmarks.md                    Settlement Job benchmark: environment, method, results and how to reproduce them
 docs/load-tests.md                    Load test results: environment, method, results, findings and how to reproduce them
 load-tests/                           k6 scenarios (smoke, authorize, lifecycle, idempotency, stress) and their shared setup of the data
+k8s/
+  base/                               Kustomize base: every workload and its configuration in the card-platform namespace
+  overlays/local/                     Local overlay: replicas, image tag and pull policy, development secrets, anonymous dashboard
+  build-images.sh                     Builds the four container images with the .NET SDK, tagged local
+  settle.sh                           Runs the Settlement Job once for a date, as a Job derived from the CronJob
+  smoke.sh                            End-to-end smoke of the deployed platform (purchase, capture, settlement, fraud loop)
 ```
 
 ## Roadmap
@@ -950,7 +1103,7 @@ load-tests/                           k6 scenarios (smoke, authorize, lifecycle,
 - [x] Settlement Job: batched file generation with before/after [benchmarks](docs/benchmarks.md)
 - [x] Integration tests with Testcontainers
 - [x] Load tests with k6 and published [results](docs/load-tests.md)
-- [ ] Kubernetes manifests
+- [x] [Kubernetes manifests](#running-on-kubernetes)
 
 ## Architecture decisions
 
