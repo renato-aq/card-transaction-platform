@@ -66,6 +66,13 @@ spec:
                 configMapKeyRef:
                   name: platform-config
                   key: HealthChecks__ExposeEndpoints
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              valueFrom:
+                configMapKeyRef:
+                  name: platform-config
+                  key: OTEL_EXPORTER_OTLP_ENDPOINT
+            - name: OTEL_SERVICE_NAME
+              value: authorization-api
           securityContext: &containerSecurityContext
             allowPrivilegeEscalation: false
             capabilities:

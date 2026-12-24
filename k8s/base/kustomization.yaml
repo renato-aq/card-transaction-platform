@@ -9,6 +9,7 @@ resources:
   - kafka.yaml
   - kafka-topics-job.yaml
   - config.yaml
+  - aspire-dashboard.yaml
   - ledger-api.yaml
   - authorization-api.yaml
   - fraud-worker.yaml

@@ -54,3 +54,14 @@ patches:
       - op: add
         path: /spec/template/spec/containers/0/imagePullPolicy
         value: IfNotPresent
+  # FOR LOCAL DEVELOPMENT ONLY. The dashboard UI and its OTLP endpoint without authentication:
+  # anyone who reaches the Service can read the telemetry.
+  - target:
+      kind: Deployment
+      name: aspire-dashboard
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env
+        value:
+          - name: ASPIRE_DASHBOARD_UNSECURED_ALLOW_ANONYMOUS
+            value: "true"

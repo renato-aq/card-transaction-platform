@@ -15,3 +15,6 @@ data:
   Ledger__BaseAddress: http://ledger-api
   # Maps /health and /alive outside Development, for the probes.
   HealthChecks__ExposeEndpoints: "true"
+  # The OTLP gRPC endpoint of the Aspire Dashboard Service; ServiceDefaults exports only when
+  # it is set. Each workload sets its own OTEL_SERVICE_NAME.
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://aspire-dashboard:18889
