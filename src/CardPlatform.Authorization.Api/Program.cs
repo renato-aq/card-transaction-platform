@@ -29,7 +29,11 @@ var app = builder.Build();
 // `migrate` applies the migrations and ends, without starting the server or the hosted services (deployment step).
 if (args is ["migrate", ..])
 {
-    return await MigrateCommand.RunAsync(app.Services);
+    // Disposing the app flushes the console logger queue and the OTLP exporters before the process exits.
+    await using (app)
+    {
+        return await MigrateCommand.RunAsync(app.Services);
+    }
 }
 
 app.UseExceptionHandler();
