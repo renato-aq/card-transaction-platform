@@ -35,3 +35,32 @@ jobs:
         with:
           name: coverage
           path: ./coverage/**/coverage.cobertura.xml
+
+  kubernetes-manifests:
+    runs-on: ubuntu-latest
+
+    env:
+      KUBECONFORM_IMAGE: ghcr.io/yannh/kubeconform:v0.8.0
+      KUBERNETES_VERSION: 1.36.5
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: azure/setup-kubectl@v5
+        with:
+          version: v1.36.5
+
+      - name: Validate the manifests
+        # An explicit `shell: bash` runs with `-o pipefail`, so a kustomize failure fails the step.
+        shell: bash
+        run: >
+          kubectl kustomize k8s/overlays/local
+          | docker run --rm -i "$KUBECONFORM_IMAGE"
+          -strict -summary -kubernetes-version "$KUBERNETES_VERSION" -
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+
+      - name: Build the container images
+        run: k8s/build-images.sh
