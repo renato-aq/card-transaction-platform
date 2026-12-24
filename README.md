@@ -750,7 +750,8 @@ Prerequisites:
 
 - [OrbStack](https://orbstack.dev/) with Kubernetes turned on (`orb start k8s`), which creates the `orbstack` context
   in `kubectl`. Its cluster shares Docker's image store, so locally built images need no registry.
-- [kubectl](https://kubernetes.io/docs/tasks/tools/) (Kustomize is built in), [jq](https://jqlang.org/) and `curl`
+- [kubectl](https://kubernetes.io/docs/tasks/tools/) (Kustomize is built in), [jq](https://jqlang.org/), `curl` and
+  `uuidgen` (the last two for the smoke test)
 - The [.NET 10 SDK](https://dotnet.microsoft.com/download), to build the images
 
 Build the container images of the four deployables (`card-platform/ledger-api`, `authorization-api`, `fraud-worker`
@@ -760,9 +761,11 @@ and `settlement-job`) with the .NET SDK's `PublishContainer`, for the host's arc
 k8s/build-images.sh
 ```
 
-Apply the local overlay and wait until the workloads are up and the topics exist:
+Select the OrbStack context, since the `kubectl` commands below, `k8s/settle.sh` and `k8s/smoke.sh` act on the
+current context, then apply the local overlay and wait until the workloads are up and the topics exist:
 
 ```bash
+kubectl config use-context orbstack
 kubectl apply -k k8s/overlays/local
 kubectl -n card-platform wait --for=condition=Available deployment --all --timeout=300s
 kubectl -n card-platform wait --for=condition=Complete job/kafka-topics --timeout=300s
