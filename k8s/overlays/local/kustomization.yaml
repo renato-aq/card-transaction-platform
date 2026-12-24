@@ -1,0 +1,15 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# The only transformation applied to the whole overlay. No labels with selectors and no name
+# prefix or suffix: later additions only append resources, generators, images and replicas.
+namespace: card-platform
+
+resources:
+  - ../../base
+
+secretGenerator:
+  # FOR LOCAL DEVELOPMENT ONLY. This password is public; never reuse it anywhere else.
+  - name: postgres-credentials
+    literals:
+      - password=local-dev-only-postgres
