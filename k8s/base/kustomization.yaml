@@ -13,3 +13,4 @@ resources:
   - ledger-api.yaml
   - authorization-api.yaml
   - fraud-worker.yaml
+  - settlement-job.yaml
