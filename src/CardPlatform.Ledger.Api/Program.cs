@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
+using CardPlatform.Ledger.Api;
 using CardPlatform.Ledger.Api.Endpoints;
 using CardPlatform.Ledger.Application;
 using CardPlatform.Ledger.Infrastructure;
@@ -23,6 +24,12 @@ builder.Services.AddOpenApi();
 
 var app = builder.Build();
 
+// `migrate` applies the migrations and ends, without starting the server or the hosted services (deployment step).
+if (args is ["migrate", ..])
+{
+    return await MigrateCommand.RunAsync(app.Services);
+}
+
 app.UseExceptionHandler();
 app.UseStatusCodePages();
 
@@ -40,6 +47,8 @@ app.MapTransactionEndpoints();
 app.MapHoldEndpoints();
 
 await app.RunAsync();
+
+return 0;
 
 // Exposes the entry point to WebApplicationFactory in integration tests.
 public partial class Program;
